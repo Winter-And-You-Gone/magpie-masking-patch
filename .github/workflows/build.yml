@@ -1,18 +1,29 @@
 name: Build Patched Magpie
 
 on:
-  push:
-    branches: [main]
+  schedule:
+    # 20:30 UTC = 04:30 CST (every 3 days: days 1,4,7,10,13,16,19,22,25,28,31)
+    - cron: '30 20 */3 * *'
   workflow_dispatch:
     inputs:
       magpie_version:
-        description: 'Upstream yetone/magpie tag'
+        description: 'Upstream yetone/magpie tag (blank = latest stable release)'
         required: false
-        default: 'v0.1.7929'
+        default: ''
       patch_file:
-        description: 'Patch file path in repo'
+        description: 'Patch file path in repo root (blank = auto-select latest magpie-*-masking-remote.patch)'
         required: false
-        default: 'magpie-v0.1.7929-masking-remote.patch'
+        default: ''
+  push:
+    branches: [main]
+    paths:
+      - 'magpie-*-masking-remote.patch'
+      - 'Dockerfile'
+      - '.github/workflows/build.yml'
+
+concurrency:
+  group: build-patched-magpie
+  cancel-in-progress: false
 
 env:
   REGISTRY: ghcr.io
@@ -29,61 +40,125 @@ jobs:
       - name: Checkout patch repo
         uses: actions/checkout@v4
 
-      - name: Set build parameters
+      - name: Resolve build parameters
         id: vars
-        run: |
-          VERSION="${{ inputs.magpie_version || 'v0.1.7929' }}"
-          PATCH="${{ inputs.patch_file || 'magpie-v0.1.7929-masking-remote.patch' }}"
-          IMAGE_TAG="${VERSION}-masking-remote"
-          LOWER_IMAGE=$(echo "${REGISTRY}/${IMAGE_NAME}" | tr '[:upper:]' '[:lower:]')
-          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
-          echo "patch=${PATCH}" >> "$GITHUB_OUTPUT"
-          echo "image_tag=${IMAGE_TAG}" >> "$GITHUB_OUTPUT"
-          echo "image=${LOWER_IMAGE}" >> "$GITHUB_OUTPUT"
-
-      - name: Clone upstream yetone/magpie and apply patch
-        run: |
-          git clone --depth 1 --branch "${{ steps.vars.outputs.version }}" https://github.com/yetone/magpie.git upstream
-          cd upstream
-          echo "Upstream HEAD: $(git rev-parse HEAD)"
-          git apply --check "../${{ steps.vars.outputs.patch }}"
-          git apply "../${{ steps.vars.outputs.patch }}"
-          git diff --stat
-
-      - name: Set up Go
-        uses: actions/setup-go@v5
-        with:
-          go-version-file: upstream/go.mod
-          cache-dependency-path: upstream/go.sum
-
-      - name: Run patched package tests
-        working-directory: upstream
         env:
-          CGO_ENABLED: '0'
+          INPUT_MAGPIE_VERSION: ${{ inputs.magpie_version }}
+          INPUT_PATCH_FILE: ${{ inputs.patch_file }}
+          EVENT_NAME: ${{ github.event_name }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          go vet -tags nogui,grpcnotrace ./internal/masking ./internal/pii ./internal/pii/guard
-          go test -tags nogui,grpcnotrace -count=1 ./internal/masking/... ./internal/pii
+          set -euo pipefail
 
-      - name: Build static Linux amd64 binary
-        working-directory: upstream
-        run: |
-          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build \
-            -tags nogui,grpcnotrace -trimpath \
-            -ldflags "-s -w -X runtime.godebugDefault=profstackdepth=20 -X main.version=${{ steps.vars.outputs.image_tag }}" \
-            -o ../magpie-linux-amd64 .
-          sha256sum ../magpie-linux-amd64 > ../magpie-linux-amd64.sha256
-          ls -lh ../magpie-linux-amd64
+          VERSION="$(printf '%s' "${INPUT_MAGPIE_VERSION}" | xargs)"
+          PATCH="$(printf '%s' "${INPUT_PATCH_FILE}" | xargs)"
 
-      - name: Upload binary artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: magpie-linux-amd64-${{ steps.vars.outputs.image_tag }}
-          path: |
-            magpie-linux-amd64
-            magpie-linux-amd64.sha256
+          if [[ -z "${VERSION}" ]]; then
+            RELEASE_JSON="${RUNNER_TEMP}/magpie-latest-release.json"
+            API_URL="https://api.github.com/repos/yetone/magpie/releases/latest"
+            FETCHED=false
+            if [[ -n "${GH_TOKEN}" ]]; then
+              if curl -fsSL \
+                -H "Accept: application/vnd.github+json" \
+                -H "X-GitHub-Api-Version: 2022-11-28" \
+                -H "Authorization: Bearer ${GH_TOKEN}" \
+                "${API_URL}" -o "${RELEASE_JSON}" 2>/dev/null; then
+                FETCHED=true
+              else
+                echo "::warning::Authenticated query to ${API_URL} failed; retrying unauthenticated."
+              fi
+            fi
+            if [[ "${FETCHED}" != "true" ]]; then
+              curl -fsSL \
+                -H "Accept: application/vnd.github+json" \
+                -H "X-GitHub-Api-Version: 2022-11-28" \
+                "${API_URL}" -o "${RELEASE_JSON}"
+            fi
 
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
+            IS_STABLE="$(jq -r '(.draft == false) and (.prerelease == false)' "${RELEASE_JSON}")"
+            if [[ "${IS_STABLE}" != "true" ]]; then
+              echo "::error::Latest upstream release response is not a stable (non-draft, non-prerelease) release."
+              exit 1
+            fi
+            VERSION="$(jq -r '.tag_name // empty' "${RELEASE_JSON}")"
+            if [[ -z "${VERSION}" ]]; then
+              echo "::error::Failed to resolve tag_name from ${API_URL}."
+              exit 1
+            fi
+          fi
+
+          if [[ ! "${VERSION}" =~ ^[A-Za-z0-9._-]+$ ]]; then
+            echo "::error::Invalid magpie_version format: ${VERSION}"
+            exit 1
+          fi
+
+          if [[ -n "${PATCH}" ]]; then
+            if [[ "${PATCH}" == /* || "${PATCH}" == *".."* ]]; then
+              echo "::error::Invalid patch_file path: ${PATCH}"
+              exit 1
+            fi
+            if [[ ! -f "${PATCH}" ]]; then
+              echo "::error::Specified patch file does not exist: ${PATCH}"
+              exit 1
+            fi
+          else
+            shopt -s nullglob
+            CANDIDATES=(magpie-*-masking-remote.patch)
+            shopt -u nullglob
+            COUNT="${#CANDIDATES[@]}"
+            if [[ "${COUNT}" -eq 0 ]]; then
+              echo "::error::No magpie-*-masking-remote.patch file found in repo root."
+              exit 1
+            elif [[ "${COUNT}" -eq 1 ]]; then
+              PATCH="${CANDIDATES[0]}"
+            else
+              VERSIONS_LIST=()
+              for f in "${CANDIDATES[@]}"; do
+                if [[ ! "${f}" =~ ^magpie-(v[0-9]+(\.[0-9]+)*)-masking-remote\.patch$ ]]; then
+                  echo "::error::Ambiguous patch files in repo root (non-standard name: ${f}): ${CANDIDATES[*]}"
+                  exit 1
+                fi
+                VERSIONS_LIST+=("${BASH_REMATCH[1]}")
+              done
+              DUP_COUNT="$(printf '%s\n' "${VERSIONS_LIST[@]}" | sort | uniq -d | wc -l)"
+              if [[ "${DUP_COUNT}" -ne 0 ]]; then
+                echo "::error::Ambiguous patch files sharing the same version: ${CANDIDATES[*]}"
+                exit 1
+              fi
+              LATEST_VER="$(printf '%s\n' "${VERSIONS_LIST[@]}" | sort -V | tail -n 1)"
+              PATCH="magpie-${LATEST_VER}-masking-remote.patch"
+            fi
+          fi
+
+          BASE_VERSION=""
+          PATCH_BASENAME="$(basename "${PATCH}")"
+          if [[ "${PATCH_BASENAME}" =~ ^magpie-(v[0-9A-Za-z._-]+)-masking-remote\.patch$ ]]; then
+            BASE_VERSION="${BASH_REMATCH[1]}"
+          fi
+
+          IMAGE_TAG="${VERSION}-masking-remote"
+          LOWER_IMAGE="$(printf '%s/%s' "${REGISTRY}" "${IMAGE_NAME}" | tr '[:upper:]' '[:lower:]')"
+
+          if [[ -n "${BASE_VERSION}" && "${BASE_VERSION}" != "${VERSION}" ]]; then
+            COMPARE_URL="https://github.com/yetone/magpie/compare/${BASE_VERSION}...${VERSION}"
+          else
+            COMPARE_URL="https://github.com/yetone/magpie/releases/tag/${VERSION}"
+          fi
+
+          {
+            echo "version=${VERSION}"
+            echo "patch=${PATCH}"
+            echo "base_version=${BASE_VERSION}"
+            echo "compare_url=${COMPARE_URL}"
+            echo "image_tag=${IMAGE_TAG}"
+            echo "image=${LOWER_IMAGE}"
+          } >> "${GITHUB_OUTPUT}"
+
+          echo "Event: ${EVENT_NAME}"
+          echo "Target version: ${VERSION}"
+          echo "Patch file: ${PATCH}"
+          echo "Base version: ${BASE_VERSION:-unknown}"
+          echo "Image: ${LOWER_IMAGE}:${IMAGE_TAG}"
 
       - name: Log in to GHCR
         uses: docker/login-action@v3
@@ -92,7 +167,121 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
+      - name: Check if image tag already exists in GHCR
+        id: check
+        if: github.event_name == 'schedule'
+        env:
+          IMAGE: ${{ steps.vars.outputs.image }}
+          IMAGE_TAG: ${{ steps.vars.outputs.image_tag }}
+        run: |
+          set -euo pipefail
+          ERR_FILE="${RUNNER_TEMP}/manifest.err"
+          if docker manifest inspect "${IMAGE}:${IMAGE_TAG}" >/dev/null 2>"${ERR_FILE}"; then
+            echo "exists=true" >> "${GITHUB_OUTPUT}"
+            {
+              echo "### Already Built — Skipping"
+              echo "- Already built \`${IMAGE_TAG}\`, skipping."
+              echo "- Image: \`${IMAGE}:${IMAGE_TAG}\`"
+            } >> "${GITHUB_STEP_SUMMARY}"
+            echo "Already built ${IMAGE_TAG}, skipping."
+          else
+            ERR_MSG="$(cat "${ERR_FILE}" 2>/dev/null || true)"
+            if printf '%s' "${ERR_MSG}" | grep -qiE 'unauthorized|denied|forbidden'; then
+              echo "::error::Permission error checking GHCR manifest for ${IMAGE}:${IMAGE_TAG}"
+              printf '%s\n' "${ERR_MSG}"
+              exit 1
+            fi
+            if ! printf '%s' "${ERR_MSG}" | grep -qiE 'manifest unknown|no such manifest|not found'; then
+              echo "::warning::Unexpected response from docker manifest inspect; proceeding with build."
+              printf '%s\n' "${ERR_MSG}"
+            fi
+            echo "exists=false" >> "${GITHUB_OUTPUT}"
+            echo "Tag ${IMAGE_TAG} not found in GHCR; proceeding to build."
+          fi
+
+      - name: Clone upstream yetone/magpie and apply patch
+        id: upstream
+        if: steps.check.outputs.exists != 'true'
+        env:
+          VERSION: ${{ steps.vars.outputs.version }}
+          PATCH: ${{ steps.vars.outputs.patch }}
+          COMPARE_URL: ${{ steps.vars.outputs.compare_url }}
+        run: |
+          set -euo pipefail
+          git clone --depth 1 --branch "${VERSION}" https://github.com/yetone/magpie.git upstream
+          UPSTREAM_HEAD="$(git -C upstream rev-parse HEAD)"
+          echo "Upstream HEAD: ${UPSTREAM_HEAD}"
+
+          ERR_FILE="${RUNNER_TEMP}/apply_check.err"
+          if ! git -C upstream apply --check "../${PATCH}" 2>"${ERR_FILE}"; then
+            {
+              echo "### Patch Apply Failed"
+              echo "- Target tag: \`${VERSION}\` (\`${UPSTREAM_HEAD}\`)"
+              echo "- Patch file: \`${PATCH}\`"
+              echo "- Upstream compare: ${COMPARE_URL}"
+              echo ""
+              echo "#### \`git apply --check\` stderr"
+              echo '```text'
+              cat "${ERR_FILE}"
+              echo '```'
+            } >> "${GITHUB_STEP_SUMMARY}"
+            cat "${ERR_FILE}" >&2
+            exit 1
+          fi
+
+          git -C upstream apply "../${PATCH}"
+          git -C upstream diff --stat
+          echo "head=${UPSTREAM_HEAD}" >> "${GITHUB_OUTPUT}"
+
+      - name: Set up Go
+        if: steps.check.outputs.exists != 'true'
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: upstream/go.mod
+          cache-dependency-path: upstream/go.sum
+
+      - name: Run patched package tests
+        if: steps.check.outputs.exists != 'true'
+        working-directory: upstream
+        env:
+          CGO_ENABLED: '0'
+          VERSION: ${{ steps.vars.outputs.version }}
+          PATCH: ${{ steps.vars.outputs.patch }}
+          COMPARE_URL: ${{ steps.vars.outputs.compare_url }}
+        run: |
+          set -euo pipefail
+          LOG_FILE="${RUNNER_TEMP}/go_check.log"
+
+          run_stage() {
+            local stage="$1"
+            shift
+            echo "=== ${stage} ==="
+            if ! "$@" 2>&1 | tee "${LOG_FILE}"; then
+              {
+                echo "### ${stage} Failed"
+                echo "- Target tag: \`${VERSION}\`"
+                echo "- Patch file: \`${PATCH}\`"
+                echo "- Upstream compare: ${COMPARE_URL}"
+                echo ""
+                echo "#### Output (tail)"
+                echo '```text'
+                tail -n 100 "${LOG_FILE}"
+                echo '```'
+              } >> "${GITHUB_STEP_SUMMARY}"
+              exit 1
+            fi
+          }
+
+          run_stage "go vet" go vet -tags nogui,grpcnotrace ./internal/masking ./internal/pii ./internal/pii/guard
+          run_stage "go test" go test -tags nogui,grpcnotrace -count=1 ./internal/masking/... ./internal/pii
+
+      - name: Set up Docker Buildx
+        if: steps.check.outputs.exists != 'true'
+        uses: docker/setup-buildx-action@v3
+
       - name: Build and push GHCR image using upstream Dockerfile
+        id: build_image
+        if: steps.check.outputs.exists != 'true'
         uses: docker/build-push-action@v6
         with:
           context: upstream
@@ -106,3 +295,59 @@ jobs:
             ${{ steps.vars.outputs.image }}:latest
           cache-from: type=gha
           cache-to: type=gha,mode=max
+
+      - name: Extract /magpie binary from built image
+        id: extract
+        if: steps.check.outputs.exists != 'true'
+        env:
+          IMAGE: ${{ steps.vars.outputs.image }}
+          IMAGE_TAG: ${{ steps.vars.outputs.image_tag }}
+          DIGEST: ${{ steps.build_image.outputs.digest }}
+        run: |
+          set -euo pipefail
+          if [[ -n "${DIGEST}" ]]; then
+            PULL_REF="${IMAGE}@${DIGEST}"
+          else
+            PULL_REF="${IMAGE}:${IMAGE_TAG}"
+          fi
+          docker pull "${PULL_REF}"
+          CID="$(docker create "${PULL_REF}")"
+          trap 'docker rm -f "${CID}" >/dev/null 2>&1 || true' EXIT
+          docker cp "${CID}:/magpie" magpie-linux-amd64
+          chmod +x magpie-linux-amd64
+          sha256sum magpie-linux-amd64 > magpie-linux-amd64.sha256
+          BIN_SHA256="$(awk '{print $1}' magpie-linux-amd64.sha256)"
+          echo "sha256=${BIN_SHA256}" >> "${GITHUB_OUTPUT}"
+          ls -lh magpie-linux-amd64
+          cat magpie-linux-amd64.sha256
+
+      - name: Upload binary artifact
+        if: steps.check.outputs.exists != 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: magpie-linux-amd64-${{ steps.vars.outputs.image_tag }}
+          path: |
+            magpie-linux-amd64
+            magpie-linux-amd64.sha256
+
+      - name: Write build summary
+        if: steps.check.outputs.exists != 'true' && success()
+        env:
+          VERSION: ${{ steps.vars.outputs.version }}
+          UPSTREAM_HEAD: ${{ steps.upstream.outputs.head }}
+          PATCH: ${{ steps.vars.outputs.patch }}
+          IMAGE: ${{ steps.vars.outputs.image }}
+          IMAGE_TAG: ${{ steps.vars.outputs.image_tag }}
+          DIGEST: ${{ steps.build_image.outputs.digest }}
+          BIN_SHA256: ${{ steps.extract.outputs.sha256 }}
+          COMPARE_URL: ${{ steps.vars.outputs.compare_url }}
+        run: |
+          {
+            echo "### Build Succeeded"
+            echo "- Target tag: \`${VERSION}\` (\`${UPSTREAM_HEAD}\`)"
+            echo "- Patch file: \`${PATCH}\`"
+            echo "- Image tags: \`${IMAGE}:${IMAGE_TAG}\`, \`${IMAGE}:latest\`"
+            echo "- Image digest: \`${DIGEST}\`"
+            echo "- Binary SHA-256: \`${BIN_SHA256}\`"
+            echo "- Upstream compare: ${COMPARE_URL}"
+          } >> "${GITHUB_STEP_SUMMARY}"
