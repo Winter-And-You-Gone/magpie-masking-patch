@@ -1,0 +1,1368 @@
+diff --git a/internal/masking/masking.go b/internal/masking/masking.go
+index 3621872..2378df3 100644
+--- a/internal/masking/masking.go
++++ b/internal/masking/masking.go
+@@ -10,6 +10,7 @@ import (
+ 	"fmt"
+ 	"log"
+ 	"net/http"
++	"os"
+ 	"runtime/debug"
+ 	"slices"
+ 	"strings"
+@@ -101,6 +102,9 @@ func WithUnread(ctx context.Context) (context.Context, func() int) {
+ var modelThere filememo.Once[bool]
+ 
+ func installed(m pii.Model) bool {
++	if pii.GuardRemoteConfigured() && m.ID() == pii.AstrLinkGuard {
++		return true
++	}
+ 	return modelThere.Get(m.ID()+" "+pii.Root(), m.Installed)
+ }
+ 
+@@ -276,8 +280,39 @@ func toGuard() {
+ // unbounded, every request queued behind the first (shensmart on
+ // Discord, 10-28: Codex's requests sat masking once the default's
+ // download finished). What the model read meanwhile is kept, so the next
+-// request finds it. A var for tests.
+-var defaultWait = 2 * time.Second
++// request finds it. A var for tests; MAGPIE_MASKING_WAIT overrides it
++// (effectiveDefaultWait).
++var defaultWait = 5 * time.Second
++
++// MAGPIE_MASKING_WAIT is a Go duration that overrides defaultWait (the
++// wait for the model on by default, and the shortened wait while it is
++// behind); strictWait for a model the user turned on is not overridden.
++// An invalid or non-positive value falls back to 5s and logs one line
++// without the value, never panicking.
++const (
++	waitEnv         = "MAGPIE_MASKING_WAIT"
++	waitEnvFallback = 5 * time.Second
++)
++
++var waitEnvLogged atomic.Bool
++
++// effectiveDefaultWait is MAGPIE_MASKING_WAIT when set and valid, else
++// defaultWait (5s unless a test changed it); an invalid value falls back
++// to 5s.
++func effectiveDefaultWait() time.Duration {
++	v := strings.TrimSpace(os.Getenv(waitEnv))
++	if v == "" {
++		return defaultWait
++	}
++	d, err := time.ParseDuration(v)
++	if err != nil || d <= 0 {
++		if waitEnvLogged.CompareAndSwap(false, true) {
++			log.Printf("masking: MAGPIE_MASKING_WAIT is not a positive Go duration; using %s", waitEnvFallback)
++		}
++		return waitEnvFallback
++	}
++	return d
++}
+ 
+ // strictWait is how long a request waits for the local model the user
+ // turned on. Past it, what the model has read of the request is masked
+@@ -310,11 +345,12 @@ const behindAge = time.Minute
+ // waitFor is how long a request waits for the model: strictWait when the
+ // user turned it on, unless it is behind.
+ func waitFor(strict bool) time.Duration {
++	wait := effectiveDefaultWait()
+ 	if !strict {
+-		return defaultWait
++		return wait
+ 	}
+ 	if t := behind.Load(); t != 0 && time.Since(time.Unix(0, t)) < behindAge {
+-		return min(defaultWait, strictWait)
++		return min(wait, strictWait)
+ 	}
+ 	return strictWait
+ }
+@@ -345,9 +381,17 @@ func model(ctx context.Context, m pii.Model, min float64, strict bool) redact.Mo
+ 		if err != nil {
+ 			pii.SayUnread(ctx)
+ 		}
++		failClosed := pii.GuardFailClosed()
+ 		var p *pii.Partial
+ 		switch {
+ 		case errors.As(err, &p):
++			// Fail closed with the remote guard: text the model did not
++			// read (wontFit, a backlog sent unread before, a timeout, a
++			// background read not done) must not go masked by the rules
++			// alone. Never apply an incomplete answer.
++			if failClosed && p.Missing > 0 {
++				panic(fmt.Errorf("the remote masking guard read %d of %d texts before failing: %v", p.Of-p.Missing, p.Of, p.Err))
++			}
+ 			notePartial(p, wait)
+ 			if n, _ := call.Value(unreadKey{}).(*atomic.Int64); n != nil && p.Missing > 0 {
+ 				n.Add(int64(p.Missing))
+@@ -360,11 +404,20 @@ func model(ctx context.Context, m pii.Model, min float64, strict bool) redact.Mo
+ 			if len(got) != len(texts) {
+ 				got = make([][]redact.Found, len(texts))
+ 			}
+-		case err != nil && strict:
+-			panic(err)
+ 		case err != nil:
++			if failClosed {
++				panic(fmt.Errorf("the remote masking guard failed: %w", err))
++			}
++			if strict {
++				panic(err)
++			}
+ 			return make([][]redact.Found, len(texts))
+ 		default:
++			// A bounded (default) answer can leave a backlog unread with
++			// no error: fail closed too.
++			if failClosed && pii.Unread(call) {
++				panic(fmt.Errorf("the remote masking guard did not read every text in %s", wait))
++			}
+ 			if strict {
+ 				behind.Store(0)
+ 			}
+diff --git a/internal/masking/remote_test.go b/internal/masking/remote_test.go
+new file mode 100644
+index 0000000..ad10fb3
+--- /dev/null
++++ b/internal/masking/remote_test.go
+@@ -0,0 +1,544 @@
++package masking
++
++import (
++	"context"
++	"encoding/json"
++	"fmt"
++	"io"
++	"net/http"
++	"net/http/httptest"
++	"path/filepath"
++	"strings"
++	"sync"
++	"sync/atomic"
++	"testing"
++	"time"
++
++	"github.com/yetone/magpie/internal/gwmw"
++	"github.com/yetone/magpie/internal/pii"
++	"github.com/yetone/magpie/internal/redact"
++	"github.com/yetone/magpie/internal/settings"
++)
++
++// remoteMaskHome is a home of its own with masking on and AstrLink Guard
++// as the model, its inference sent to MAGPIE_GUARD_URL.
++func remoteMaskHome(t *testing.T) {
++	t.Helper()
++	h := t.TempDir()
++	t.Setenv("HOME", h)
++	t.Setenv("USERPROFILE", h)
++	t.Setenv("XDG_CONFIG_HOME", filepath.Join(h, ".config"))
++	t.Setenv("XDG_CACHE_HOME", filepath.Join(h, ".cache"))
++	if err := settings.Save(settings.Settings{Redact: true, RedactPersonal: true, RedactModelAuto: true, RedactModelName: pii.AstrLinkGuard}); err != nil {
++		t.Fatal(err)
++	}
++	behind.Store(0)
++	t.Cleanup(func() { behind.Store(0); settings.Save(settings.Settings{}) })
++}
++
++type capturedGuard struct {
++	mu    sync.Mutex
++	n     int
++	auth  []string
++	texts [][]string
++}
++
++func (c *capturedGuard) add(auth string, texts []string) int {
++	c.mu.Lock()
++	defer c.mu.Unlock()
++	c.n++
++	c.auth = append(c.auth, auth)
++	c.texts = append(c.texts, texts)
++	return c.n
++}
++
++func (c *capturedGuard) count() int {
++	c.mu.Lock()
++	defer c.mu.Unlock()
++	return c.n
++}
++
++func remoteFindingsBody(texts []string, marker string) []byte {
++	results := make([]any, len(texts))
++	for i, t := range texts {
++		fs := []any{}
++		if at := strings.Index(t, marker); at >= 0 {
++			fs = append(fs, map[string]any{"start": at, "end": at + len(marker), "label": "private_person", "score": 0.95})
++		}
++		results[i] = map[string]any{"findings": fs}
++	}
++	b, _ := json.Marshal(map[string]any{"results": results})
++	return b
++}
++
++func guardBody(content string) []byte {
++	b, _ := json.Marshal(map[string]any{
++		"model": "m",
++		"messages": []any{
++			map[string]any{"role": "user", "content": content},
++		},
++	})
++	return b
++}
++
++// With MAGPIE_GUARD_URL set, findings from the remote service become
++// placeholders and are put back; the SHA-256 cross-round cache means a
++// repeated request does not ask the service again; streaming restore
++// keeps a placeholder split across writes safe.
++func TestRemoteGuardMaskRestoreCacheAndStream(t *testing.T) {
++	remoteMaskHome(t)
++	const marker = "Zorblax Quuxington"
++	cap := new(capturedGuard)
++	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		if r.Method != http.MethodPost || r.URL.Path != "/v1/detect" {
++			t.Errorf("request %s %s", r.Method, r.URL.Path)
++		}
++		var req struct {
++			Texts []string `json:"texts"`
++		}
++		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
++			t.Errorf("request JSON: %v", err)
++		}
++		cap.add(r.Header.Get("Authorization"), req.Texts)
++		w.Header().Set("Content-Type", "application/json")
++		_, _ = w.Write(remoteFindingsBody(req.Texts, marker))
++	}))
++	defer srv.Close()
++	t.Setenv("MAGPIE_GUARD_URL", srv.URL+"/")
++	t.Setenv("MAGPIE_GUARD_TOKEN", "fake-token-4b8c")
++	t.Setenv("MAGPIE_GUARD_FAIL_CLOSED", "")
++
++	body := guardBody("please ask " + marker + " to rotate the key sk-ant-api03-" + strings.Repeat("Z", 40))
++	out, hits := Masker{}.JSONHitsContext(context.Background(), body)
++	if strings.Contains(string(out), marker) {
++		t.Fatalf("the remote model's name went as written: %s", out)
++	}
++	if strings.Contains(string(out), strings.Repeat("Z", 40)) {
++		t.Fatalf("the rules didn't mask the key: %s", out)
++	}
++	if cap.count() != 1 {
++		t.Fatalf("first request made %d POSTs, want 1", cap.count())
++	}
++	if cap.auth[0] != "Bearer fake-token-4b8c" {
++		t.Fatalf("Authorization %q", cap.auth[0])
++	}
++	if len(cap.texts[0]) != 1 {
++		t.Fatalf("one chunk per request: %d texts", len(cap.texts[0]))
++	}
++	var placeholder string
++	for _, h := range hits {
++		if h.By == "model" && h.Kind == "PERSON" {
++			placeholder = h.Placeholder
++		}
++	}
++	if placeholder == "" {
++		t.Fatalf("no model PERSON hit: %#v", hits)
++	}
++	if got := (Masker{}).Restore(placeholder, false); got != marker {
++		t.Fatalf("Restore(%q) = %q, want %q", placeholder, got, marker)
++	}
++
++	// the same request again: every text is in the SHA-256 cache, no POST
++	out2, _ := Masker{}.JSONHitsContext(context.Background(), body)
++	if cap.count() != 1 {
++		t.Fatalf("a cached request made %d POSTs in all, want 1", cap.count())
++	}
++	if string(out2) != string(out) {
++		t.Fatalf("cached output differs:\n%s\nwas\n%s", out2, out)
++	}
++
++	// streaming restore of a placeholder split across writes
++	rec := httptest.NewRecorder()
++	rw, done := (Masker{}).Writer(rec)
++	resp := `{"reply":"I wrote to ` + placeholder + ` today"}`
++	cut := len(placeholder) / 2
++	if _, err := io.WriteString(rw, resp[:strings.Index(resp, placeholder)+cut]); err != nil {
++		t.Fatal(err)
++	}
++	if _, err := io.WriteString(rw, resp[strings.Index(resp, placeholder)+cut:]); err != nil {
++		t.Fatal(err)
++	}
++	done()
++	if got := rec.Body.String(); !strings.Contains(got, marker) || strings.Contains(got, placeholder) {
++		t.Fatalf("stream restore: %s", got)
++	}
++}
++
++// Ordinary mode (fail-closed off): HTTP 500, bad JSON and a timeout mask
++// by the rules alone, apply no span from the failed response, and the
++// timeout follows MAGPIE_MASKING_WAIT.
++func TestRemoteGuardOrdinaryFailures(t *testing.T) {
++	const marker = "Fatima Rossi"
++	secret := "sk-ant-api03-" + strings.Repeat("Q", 40)
++	body := guardBody("ask " + marker + " about " + secret)
++	for _, tc := range []struct {
++		name    string
++		handler func(w http.ResponseWriter, r *http.Request)
++	}{
++		{"500", func(w http.ResponseWriter, r *http.Request) {
++			w.WriteHeader(http.StatusInternalServerError)
++			_, _ = io.WriteString(w, `{"results":[]}`)
++		}},
++		{"bad json", func(w http.ResponseWriter, r *http.Request) {
++			_, _ = io.WriteString(w, `{"results":`)
++		}},
++		{"timeout", func(w http.ResponseWriter, r *http.Request) {
++			_, _ = io.Copy(io.Discard, r.Body)
++			time.Sleep(500 * time.Millisecond)
++		}},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			remoteMaskHome(t)
++			wasDefault := defaultWait
++			defaultWait = 10 * time.Second
++			t.Cleanup(func() { defaultWait = wasDefault })
++			srv := httptest.NewServer(http.HandlerFunc(tc.handler))
++			defer srv.Close()
++			t.Setenv("MAGPIE_GUARD_URL", srv.URL)
++			t.Setenv("MAGPIE_GUARD_TOKEN", "fake-token")
++			t.Setenv("MAGPIE_GUARD_FAIL_CLOSED", "")
++			t.Setenv("MAGPIE_MASKING_WAIT", "120ms")
++			began := time.Now()
++			out, hits := Masker{}.JSONHitsContext(context.Background(), body)
++			if took := time.Since(began); took > 3*time.Second {
++				t.Fatalf("%s held the request %v", tc.name, took)
++			}
++			if strings.Contains(string(out), strings.Repeat("Q", 40)) {
++				t.Fatalf("the rules didn't mask the secret: %s", out)
++			}
++			if !strings.Contains(string(out), marker) {
++				t.Fatalf("a span from the failed response was applied: %s", out)
++			}
++			for _, h := range hits {
++				if h.By == "model" {
++					t.Fatalf("a model hit came from a failed response: %#v", h)
++				}
++			}
++		})
++	}
++}
++
++// Fail closed: the same failures make the masking call fail (a panic
++// that gwmw.Safely turns into an error), so the gateway sends nothing.
++func TestRemoteGuardFailClosed(t *testing.T) {
++	const marker = "Zorblax Quuxington"
++	secret := "sk-ant-api03-" + strings.Repeat("W", 40)
++	body := guardBody("ask " + marker + " about " + secret)
++	for _, tc := range []struct {
++		name    string
++		handler func(w http.ResponseWriter, r *http.Request)
++	}{
++		{"500", func(w http.ResponseWriter, r *http.Request) {
++			w.WriteHeader(http.StatusInternalServerError)
++			_, _ = io.WriteString(w, `{"error":"no","token":"fake-token-9z","text":"`+marker+`"}`)
++		}},
++		{"bad json", func(w http.ResponseWriter, r *http.Request) {
++			_, _ = io.WriteString(w, `{"results":[{"findings":[`)
++		}},
++		{"timeout", func(w http.ResponseWriter, r *http.Request) {
++			_, _ = io.Copy(io.Discard, r.Body)
++			time.Sleep(500 * time.Millisecond)
++		}},
++		{"unauthorized", func(w http.ResponseWriter, r *http.Request) {
++			w.WriteHeader(http.StatusUnauthorized)
++		}},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			remoteMaskHome(t)
++			wasDefault := defaultWait
++			defaultWait = 10 * time.Second
++			t.Cleanup(func() { defaultWait = wasDefault })
++			srv := httptest.NewServer(http.HandlerFunc(tc.handler))
++			defer srv.Close()
++			t.Setenv("MAGPIE_GUARD_URL", srv.URL)
++			t.Setenv("MAGPIE_GUARD_TOKEN", "fake-token-9z")
++			t.Setenv("MAGPIE_GUARD_FAIL_CLOSED", "1")
++			t.Setenv("MAGPIE_MASKING_WAIT", "120ms")
++			began := time.Now()
++			_, err := gwmw.Safely(func() []byte {
++				b, _ := Masker{}.JSONHitsContext(context.Background(), body)
++				return b
++			})
++			if took := time.Since(began); took > 3*time.Second {
++				t.Fatalf("%s held the request %v", tc.name, took)
++			}
++			if err == nil {
++				t.Fatalf("%s: fail-closed let the request through", tc.name)
++			}
++			if !strings.Contains(err.Error(), "masking failed, so nothing was sent") {
++				t.Fatalf("error is not the fail-closed one: %v", err)
++			}
++			for _, s := range []string{marker, secret, "fake-token-9z"} {
++				if strings.Contains(err.Error(), s) {
++					t.Fatalf("error leaked %q: %v", s, err)
++				}
++			}
++		})
++	}
++}
++
++// partialModel returns a pii.Partial: what a wait ending (defaultWait or
++// strictWait), wontFit's early answer, or a backlog looks like from the
++// model.
++type partialModel struct {
++	fake
++	err error
++}
++
++func (m partialModel) Find(context.Context, []string) ([][]redact.Found, error) {
++	if m.err != nil {
++		return nil, m.err
++	}
++	return nil, &pii.Partial{Missing: 1, Of: 2, Err: fmt.Errorf("the model wouldn't read the rest before the wait ran out: %w", context.DeadlineExceeded)}
++}
++
++// unreadModel answers with no error and says a text wasn't read: the
++// Bounded (default) answer for a backlog sent unread before.
++type unreadModel struct{ fake }
++
++func (m unreadModel) Find(ctx context.Context, texts []string) ([][]redact.Found, error) {
++	pii.SayUnread(ctx)
++	return make([][]redact.Found, len(texts)), nil
++}
++
++func withPicked(t *testing.T, m pii.Model) {
++	t.Helper()
++	wasPicked, wasFetch, wasDisk := picked, fetch, onDisk
++	picked = func(settings.Settings) pii.Model { return m }
++	fetch = func(pii.Model, bool) {}
++	onDisk = func() bool { return true }
++	t.Cleanup(func() { picked, fetch, onDisk = wasPicked, wasFetch, wasDisk })
++}
++
++// Fail closed for Partial (defaultWait/strictWait timeout, wontFit) and
++// for a backlog answered unread with no error: the model closure panics
++// rather than returning rules-only findings. Non-fail-closed keeps the
++// existing local behavior.
++func TestRemoteGuardFailClosedPartialAndBacklog(t *testing.T) {
++	remoteMaskHome(t)
++	t.Setenv("MAGPIE_GUARD_URL", "http://127.0.0.1:1")
++	t.Setenv("MAGPIE_GUARD_FAIL_CLOSED", "1")
++	partial := partialModel{fake: fake{installed: true}}
++	for _, strict := range []bool{false, true} {
++		withPicked(t, partial)
++		func() {
++			defer func() {
++				r := recover()
++				if r == nil {
++					t.Fatalf("strict=%v: a Partial with uncanned text did not fail closed", strict)
++				}
++			}()
++			model(context.Background(), partial, 0.8, strict)([]string{"a", "b"})
++		}()
++	}
++	// backlog: Bounded answers nil with SayUnread; fail-closed must not
++	// take it as success. optionsOf gives the model this ctx (TellUnread).
++	unreadCtx := pii.TellUnread(context.Background(), new(atomic.Bool))
++	withPicked(t, unreadModel{fake{installed: true}})
++	func() {
++		defer func() {
++			if r := recover(); r == nil {
++				t.Fatal("a backlog answered unread did not fail closed")
++			}
++		}()
++		model(unreadCtx, unreadModel{fake{installed: true}}, 0.8, false)([]string{"a", "b"})
++	}()
++
++	// without fail-closed the same Partial/unread are rules alone as before
++	t.Setenv("MAGPIE_GUARD_FAIL_CLOSED", "")
++	got := model(context.Background(), partial, 0.8, false)([]string{"a", "b"})
++	if len(got) != 2 || len(got[0]) != 0 || len(got[1]) != 0 {
++		t.Fatalf("non-fail-closed partial: %#v", got)
++	}
++	got = model(unreadCtx, unreadModel{fake{installed: true}}, 0.8, false)([]string{"a", "b"})
++	if len(got) != 2 {
++		t.Fatalf("non-fail-closed backlog: %#v", got)
++	}
++}
++
++// A fail-closed remote request against a service that answers nothing
++// fails the whole JSONHitsContext call (no rules-only output).
++func TestRemoteGuardFailClosedPartialAtMasker(t *testing.T) {
++	remoteMaskHome(t)
++	wasWait := defaultWait
++	defaultWait = 100 * time.Millisecond
++	t.Cleanup(func() { defaultWait = wasWait })
++	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		_, _ = io.Copy(io.Discard, r.Body)
++		time.Sleep(500 * time.Millisecond)
++	}))
++	defer srv.Close()
++	t.Setenv("MAGPIE_GUARD_URL", srv.URL)
++	t.Setenv("MAGPIE_GUARD_TOKEN", "")
++	t.Setenv("MAGPIE_GUARD_FAIL_CLOSED", "true")
++	t.Setenv("MAGPIE_MASKING_WAIT", "120ms")
++	body := guardBody("ask Zorblax Quuxington")
++	defer func() {
++		if recover() == nil {
++			t.Fatal("fail-closed did not stop a request whose guard timed out")
++		}
++	}()
++	_, _ = Masker{}.JSONHitsContext(context.Background(), body)
++}
++
++// MAGPIE_MASKING_WAIT overrides defaultWait (Go duration, invalid or
++// non-positive falls back to 5s), and never overrides strictWait; while
++// the model is behind the wait is min(effective default, strictWait).
++func TestMaskingWaitEnvAndStrictPriority(t *testing.T) {
++	wasDefault, wasStrict := defaultWait, strictWait
++	defaultWait, strictWait = 123*time.Millisecond, 456*time.Millisecond
++	behind.Store(0)
++	t.Cleanup(func() {
++		defaultWait, strictWait = wasDefault, wasStrict
++		behind.Store(0)
++	})
++	t.Setenv("MAGPIE_MASKING_WAIT", "")
++	if got := waitFor(false); got != 123*time.Millisecond {
++		t.Fatalf("unset env default wait %v", got)
++	}
++	if got := waitFor(true); got != 456*time.Millisecond {
++		t.Fatalf("unset env strict wait %v", got)
++	}
++	t.Setenv("MAGPIE_MASKING_WAIT", "250ms")
++	if got := waitFor(false); got != 250*time.Millisecond {
++		t.Fatalf("env default wait %v", got)
++	}
++	if got := waitFor(true); got != strictWait {
++		t.Fatalf("env overrode strictWait: %v, want %v", got, strictWait)
++	}
++	behind.Store(time.Now().UnixNano())
++	if got := waitFor(true); got != 250*time.Millisecond {
++		t.Fatalf("behind strict wait %v, want min(env, strictWait)", got)
++	}
++	behind.Store(0)
++	for _, bad := range []string{"not-a-duration", "0s", "-5s", "1"} {
++		t.Setenv("MAGPIE_MASKING_WAIT", bad)
++		if got := waitFor(false); got != 5*time.Second {
++			t.Fatalf("invalid %q: %v, want 5s", bad, got)
++		}
++		if got := waitFor(true); got != strictWait {
++			t.Fatalf("invalid %q changed strict wait: %v", bad, got)
++		}
++	}
++
++	// the wait budget really ends the model call at MAGPIE_MASKING_WAIT
++	remoteMaskHome(t)
++	t.Setenv("MAGPIE_MASKING_WAIT", "100ms")
++	defaultWait = 10 * time.Second
++	t.Setenv("MAGPIE_GUARD_URL", "")
++	t.Setenv("MAGPIE_GUARD_FAIL_CLOSED", "")
++	h := hangs{fake: fake{installed: true}, asked: make(chan struct{}, 8), release: make(chan struct{})}
++	t.Cleanup(func() { close(h.release) })
++	began := time.Now()
++	if got := model(context.Background(), h, 0.8, false)([]string{"a"}); len(got) != 1 {
++		t.Fatalf("findings %#v", got)
++	}
++	if took := time.Since(began); took > 2*time.Second {
++		t.Fatalf("MAGPIE_MASKING_WAIT not used as the wait: %v", took)
++	}
++}
++
++// waitModel answers only when its context ends, with a Partial.
++type waitModel struct{ fake }
++
++func (m waitModel) Find(ctx context.Context, texts []string) ([][]redact.Found, error) {
++	<-ctx.Done()
++	return make([][]redact.Found, len(texts)), &pii.Partial{Missing: len(texts), Of: len(texts), Err: ctx.Err()}
++}
++
++// strictWait wins over MAGPIE_MASKING_WAIT for a model the user turned on.
++func TestStrictWaitWinsOverMaskingWaitEnv(t *testing.T) {
++	wasStrict := strictWait
++	strictWait = 250 * time.Millisecond
++	behind.Store(0)
++	t.Cleanup(func() {
++		strictWait = wasStrict
++		behind.Store(0)
++	})
++	t.Setenv("MAGPIE_MASKING_WAIT", "40ms")
++	began := time.Now()
++	got := model(context.Background(), waitModel{fake{installed: true}}, 0.8, true)([]string{"a"})
++	took := time.Since(began)
++	if len(got) != 1 {
++		t.Fatalf("findings %#v", got)
++	}
++	if took < 200*time.Millisecond || took > 2*time.Second {
++		t.Fatalf("strict wait took %v, want about 250ms (not MAGPIE_MASKING_WAIT's 40ms)", took)
++	}
++}
++
++// With no MAGPIE_GUARD_URL the remote path is off and fail-closed is off
++// even when MAGPIE_GUARD_FAIL_CLOSED=1 (local behavior unchanged).
++func TestNoGuardURLKeepsLocalBehavior(t *testing.T) {
++	t.Setenv("MAGPIE_GUARD_URL", "")
++	t.Setenv("MAGPIE_GUARD_FAIL_CLOSED", "1")
++	if pii.GuardRemoteConfigured() || pii.GuardFailClosed() {
++		t.Fatal("remote/fail-closed on without a URL")
++	}
++	remoteMaskHome(t)
++	withPicked(t, unreadModel{fake{installed: true}})
++	got := model(context.Background(), unreadModel{fake{installed: true}}, 0.8, false)([]string{"a"})
++	if len(got) != 1 {
++		t.Fatalf("local behavior changed: %#v", got)
++	}
++}
++
++// A remote response whose span is valid JSON but untrusted (unknown
++// label, out of bounds) is not applied in ordinary mode either.
++func TestRemoteGuardUntrustedSpanNotApplied(t *testing.T) {
++	remoteMaskHome(t)
++	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		_, _ = io.WriteString(w, `{"results":[{"findings":[{"start":0,"end":999,"label":"private_person","score":0.99}]}]}`)
++	}))
++	defer srv.Close()
++	t.Setenv("MAGPIE_GUARD_URL", srv.URL)
++	t.Setenv("MAGPIE_GUARD_TOKEN", "")
++	t.Setenv("MAGPIE_GUARD_FAIL_CLOSED", "")
++	const marker = "Fatima Rossi"
++	out, hits := Masker{}.JSONHitsContext(context.Background(), guardBody("please ask "+marker+" today"))
++	if !strings.Contains(string(out), marker) {
++		t.Fatalf("an invalid span was applied: %s", out)
++	}
++	for _, h := range hits {
++		if h.By == "model" {
++			t.Fatalf("model hit from invalid response: %#v", h)
++		}
++	}
++}
++
++// A real backend backlog: a text the first request sent before the model
++// read it (the remote timed out) is answered unread with no error on the
++// next request; fail-closed refuses that second request too.
++func TestRemoteGuardFailClosedBacklogRealBackend(t *testing.T) {
++	remoteMaskHome(t)
++	var n atomic.Int32
++	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		_, _ = io.Copy(io.Discard, r.Body)
++		if n.Add(1) == 1 {
++			time.Sleep(350 * time.Millisecond)
++		}
++		_, _ = io.WriteString(w, `{"results":[{"findings":[]}]}`)
++	}))
++	defer srv.Close()
++	t.Setenv("MAGPIE_GUARD_URL", srv.URL)
++	t.Setenv("MAGPIE_GUARD_TOKEN", "")
++	t.Setenv("MAGPIE_MASKING_WAIT", "100ms")
++	t.Setenv("MAGPIE_GUARD_FAIL_CLOSED", "")
++	body := guardBody("please read this unique backlog text " + t.Name())
++	if _, err := gwmw.Safely(func() []byte {
++		b, _ := Masker{}.JSONHitsContext(context.Background(), body)
++		return b
++	}); err != nil {
++		t.Fatalf("first request (ordinary mode): %v", err)
++	}
++	// let the first request's background goroutine release its claim
++	time.Sleep(50 * time.Millisecond)
++	t.Setenv("MAGPIE_GUARD_FAIL_CLOSED", "1")
++	_, err := gwmw.Safely(func() []byte {
++		b, _ := Masker{}.JSONHitsContext(context.Background(), body)
++		return b
++	})
++	if err == nil {
++		t.Fatal("fail-closed let a backlog sent unread before go through")
++	}
++}
+diff --git a/internal/pii/astrlink.go b/internal/pii/astrlink.go
+index c88a405..b6e82ac 100644
+--- a/internal/pii/astrlink.go
++++ b/internal/pii/astrlink.go
+@@ -187,19 +187,31 @@ var guardTurn = make(chan struct{}, guard.Cores())
+ var guardLoading sync.Mutex
+ 
+ var guardBackend = &backend{
+-	turn:     guardTurn,
+-	waiting:  new(atomic.Int32),
+-	cache:    newLRU(foundMax),
+-	disk:     new(diskState),
+-	path:     func() string { return filepath.Join(guardRoot(), "found-"+guardRev[:12]+".bin") },
+-	classify: guardClassify,
+-	heldBack: guardHeldBack,
+-	chunk:    guardChunk,
++	turn:        guardTurn,
++	waiting:     new(atomic.Int32),
++	cache:       newLRU(foundMax),
++	disk:        new(diskState),
++	path:        func() string { return filepath.Join(guardRoot(), "found-"+guardRev[:12]+".bin") },
++	classify:    guardClassify,
++	classifyCtx: guardClassifyContext,
++	heldBack:    guardHeldBack,
++	chunk:       guardChunk,
+ }
+ 
+ // guardClassify is what the model finds in texts, loaded if it isn't.
+ // The caller holds the backend's turn.
+ func guardClassify(texts []string) ([][]redact.Found, error) {
++	return guardClassifyContext(context.Background(), texts)
++}
++
++// guardClassifyContext is guardClassify with the request's context: with
++// MAGPIE_GUARD_URL set it asks the remote service (guardremote.go) and
++// follows ctx's deadline/cancellation; without it the local inference
++// path below is exactly the same as before.
++func guardClassifyContext(ctx context.Context, texts []string) ([][]redact.Found, error) {
++	if GuardRemoteConfigured() {
++		return guardRemoteClassify(ctx, texts)
++	}
+ 	out, err := guardClassifyTurn(texts)
+ 	gsrv.mu.Lock()
+ 	gsrv.failed = ""
+@@ -426,6 +438,9 @@ func (guardModel) Download(done func()) error {
+ func (guardModel) Cancel() { gdl.stop() }
+ 
+ func (guardModel) Warm() {
++	if GuardRemoteConfigured() {
++		return
++	}
+ 	if guardInstalled() {
+ 		go func() {
+ 			guardBackend.turn <- struct{}{}
+diff --git a/internal/pii/find.go b/internal/pii/find.go
+index ddf7b2d..2e68ad5 100644
+--- a/internal/pii/find.go
++++ b/internal/pii/find.go
+@@ -56,7 +56,11 @@ type backend struct {
+ 	disk     *diskState
+ 	path     func() string
+ 	classify func([]string) ([][]redact.Found, error)
+-	heldBack func() error
++	// classifyCtx, where set, is classify with the reading's context
++	// (AstrLink Guard over HTTP follows its deadline and cancellation);
++	// local models leave it nil and take the path below unchanged.
++	classifyCtx func(context.Context, []string) ([][]redact.Found, error)
++	heldBack    func() error
+ 	// chunk is how long a chunk of joined texts grows, and a long text's
+ 	// piece is at most: chunkSize where 0. A request that stops waiting
+ 	// leaves the model finishing the chunk it is on, so a model that reads
+@@ -126,6 +130,13 @@ func SayUnread(ctx context.Context) {
+ 	}
+ }
+ 
++// Unread says SayUnread was called for ctx's Find (TellUnread): some text
++// was answered without the model reading it.
++func Unread(ctx context.Context) bool {
++	v, _ := ctx.Value(unreadKey{}).(*atomic.Bool)
++	return v != nil && v.Load()
++}
++
+ // Full is ctx for a caller that needs every text read, not the early
+ // answer for what an earlier request sent unread: a rule pack is asked
+ // for all of its texts and fails closed if any is left.
+@@ -454,7 +465,13 @@ func (b *backend) findWith(ctx context.Context, texts []string, classify func([]
+ 				continue
+ 			}
+ 			began := time.Now()
+-			found, err := classifySafely(classify, chunks[:1])
++			var found [][]redact.Found
++			var err error
++			if b.classifyCtx != nil {
++				found, err = classifySafelyCtx(rctx, b.classifyCtx, chunks[:1])
++			} else {
++				found, err = classifySafely(classify, chunks[:1])
++			}
+ 			if err != nil {
+ 				release()
+ 				answer(result{nil, err})
+@@ -494,6 +511,18 @@ func (b *backend) findWith(ctx context.Context, texts []string, classify func([]
+ 	}
+ }
+ 
++// classifySafelyCtx is classifySafely for a backend whose classify takes
++// the reading's context.
++func classifySafelyCtx(ctx context.Context, classify func(context.Context, []string) ([][]redact.Found, error), texts []string) (out [][]redact.Found, err error) {
++	defer func() {
++		if r := recover(); r != nil {
++			log.Printf("pii: the local model panicked reading a request: %v\n%s", r, debug.Stack())
++			out, err = nil, fmt.Errorf("the local masking model failed reading this request (%v)", r)
++		}
++	}()
++	return classify(ctx, texts)
++}
++
+ // classifySafely is classify(texts), with a panic in it this request's
+ // error: it runs on a goroutine of the request's find, where a panic
+ // would end magpie and every request it serves (#4553, a stray byte in
+diff --git a/internal/pii/guardremote.go b/internal/pii/guardremote.go
+new file mode 100644
+index 0000000..cde0d68
+--- /dev/null
++++ b/internal/pii/guardremote.go
+@@ -0,0 +1,235 @@
++package pii
++
++import (
++	"bytes"
++	"context"
++	"encoding/json"
++	"errors"
++	"fmt"
++	"io"
++	"math"
++	"net/http"
++	"os"
++	"strings"
++	"time"
++
++	"github.com/yetone/magpie/internal/pii/guard"
++	"github.com/yetone/magpie/internal/redact"
++)
++
++// AstrLink Guard can run as an HTTP service instead of in this process:
++// the model of internal/pii/guard (astrlink-guard v0.1.3) over
++// POST <MAGPIE_GUARD_URL>/v1/detect with
++// Authorization: Bearer <MAGPIE_GUARD_TOKEN>. Only the inference itself
++// is remote: the SHA-256 cross-request cache (memory LRU and
++// found-*.bin), the 12 KB piece/overlap constants, the 4 KB guard chunks
++// and the placeholder / restore logic stay exactly here.
++const (
++	guardURLEnv        = "MAGPIE_GUARD_URL"
++	guardTokenEnv      = "MAGPIE_GUARD_TOKEN"
++	guardFailClosedEnv = "MAGPIE_GUARD_FAIL_CLOSED"
++
++	guardDetectPath = "/v1/detect"
++	// guardMaxTexts is how many texts one POST may carry. The backend
++	// today asks one chunk at a time (one element), but the protocol
++	// keeps batches for a future caller that joins them.
++	guardMaxTexts = 16
++	// guardMaxTextBytes is guardChunk (4 KiB): the largest chunk or piece
++	// the AstrLink Guard backend asks the model about (pii.find.go).
++	guardMaxTextBytes = guardChunk
++	// guardMaxRequestBytes caps the sum of texts in one POST.
++	guardMaxRequestBytes = 16 << 10
++	// guardMaxResponseBytes caps the response body read by the client.
++	guardMaxResponseBytes = 1 << 20
++	// guardNoDeadlineTimeout bounds a request whose context has no
++	// deadline: only the background continuation after a strict-wait
++	// answer has one (see findWith). Requests tied to a request wait are
++	// bounded by that context's deadline (MAGPIE_MASKING_WAIT/strictWait).
++	guardNoDeadlineTimeout = 30 * time.Second
++)
++
++// guardHTTPClient is the client of the remote guard. A nil Transport uses
++// http.DefaultTransport, which follows HTTP_PROXY/HTTPS_PROXY/NO_PROXY
++// from the environment (container proxies included).
++var guardHTTPClient = &http.Client{}
++
++// guardDetectRequest is POSTed to <MAGPIE_GUARD_URL>/v1/detect.
++type guardDetectRequest struct {
++	Texts []string `json:"texts"`
++}
++
++// guardDetectResponse is the service's answer: one result per text, in
++// the same order, each with the findings in that text.
++type guardDetectResponse struct {
++	Results []guardDetectResult `json:"results"`
++}
++
++type guardDetectResult struct {
++	Findings *[]guardFinding `json:"findings"`
++}
++
++// guardFinding uses raw AstrLink Guard labels (the labels of
++// internal/pii/guard.Model.Find), UTF-8 byte offsets, and a score in
++// [guard.Floor, 1]. guardLabel maps the labels exactly as the local model
++// path does (astrlink.go).
++type guardFinding struct {
++	Start int     `json:"start"`
++	End   int     `json:"end"`
++	Label string  `json:"label"`
++	Score float64 `json:"score"`
++}
++
++// guardRawLabels is the exact set of labels guard.Model.Find can return:
++// the BIO kinds of internal/pii/guard.labels.
++var guardRawLabels = map[string]bool{
++	"email":           true,
++	"phone":           true,
++	"account":         true,
++	"payment_card":    true,
++	"ip_address":      true,
++	"url":             true,
++	"common_secret":   true,
++	"private_address": true,
++	"private_date":    true,
++	"private_person":  true,
++}
++
++// guardRemoteURL is MAGPIE_GUARD_URL trimmed of surrounding spaces and
++// trailing slashes, "" when the remote service is not configured.
++func guardRemoteURL() string {
++	return strings.TrimRight(strings.TrimSpace(os.Getenv(guardURLEnv)), "/")
++}
++
++// GuardRemoteConfigured says AstrLink Guard inference is sent to a remote
++// service (MAGPIE_GUARD_URL is set).
++func GuardRemoteConfigured() bool { return guardRemoteURL() != "" }
++
++// guardRemoteToken is MAGPIE_GUARD_TOKEN; empty sends no Authorization
++// header.
++func guardRemoteToken() string { return strings.TrimSpace(os.Getenv(guardTokenEnv)) }
++
++// GuardFailClosed says remote guard failures and partial scans must fail
++// the request instead of letting it go masked by the rules alone. It is
++// only effective with MAGPIE_GUARD_URL set: without the remote service
++// every local behavior is unchanged.
++func GuardFailClosed() bool {
++	if !GuardRemoteConfigured() {
++		return false
++	}
++	switch strings.ToLower(strings.TrimSpace(os.Getenv(guardFailClosedEnv))) {
++	case "1", "true":
++		return true
++	}
++	return false
++}
++
++// guardRemoteClassify asks the remote AstrLink Guard service about texts,
++// a batch in one POST, and returns findings per text in the same order.
++// Any transport error, non-200 status, malformed or invalid response is an
++// error and no span from that response is used.
++func guardRemoteClassify(ctx context.Context, texts []string) ([][]redact.Found, error) {
++	if len(texts) == 0 {
++		return [][]redact.Found{}, nil
++	}
++	if len(texts) > guardMaxTexts {
++		return nil, fmt.Errorf("remote masking guard batch too large: %d texts (max %d)", len(texts), guardMaxTexts)
++	}
++	total := 0
++	for _, t := range texts {
++		if len(t) > guardMaxTextBytes {
++			return nil, fmt.Errorf("remote masking guard text too long: %d bytes (max %d)", len(t), guardMaxTextBytes)
++		}
++		total += len(t)
++	}
++	if total > guardMaxRequestBytes {
++		return nil, fmt.Errorf("remote masking guard batch too large: %d bytes (max %d)", total, guardMaxRequestBytes)
++	}
++	body, err := json.Marshal(guardDetectRequest{Texts: texts})
++	if err != nil {
++		return nil, err
++	}
++	if _, ok := ctx.Deadline(); !ok {
++		var cancel context.CancelFunc
++		ctx, cancel = context.WithTimeout(ctx, guardNoDeadlineTimeout)
++		defer cancel()
++	}
++	req, err := http.NewRequestWithContext(ctx, http.MethodPost, guardRemoteURL()+guardDetectPath, bytes.NewReader(body))
++	if err != nil {
++		return nil, fmt.Errorf("remote masking guard request: %w", err)
++	}
++	req.Header.Set("Content-Type", "application/json")
++	req.Header.Set("Accept", "application/json")
++	if tok := guardRemoteToken(); tok != "" {
++		req.Header.Set("Authorization", "Bearer "+tok)
++	}
++	resp, err := guardHTTPClient.Do(req)
++	if err != nil {
++		return nil, fmt.Errorf("remote masking guard request failed: %w", err)
++	}
++	defer resp.Body.Close()
++	if resp.StatusCode != http.StatusOK {
++		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4<<10))
++		return nil, fmt.Errorf("remote masking guard returned HTTP %d", resp.StatusCode)
++	}
++	rb, err := io.ReadAll(io.LimitReader(resp.Body, guardMaxResponseBytes+1))
++	if err != nil {
++		return nil, fmt.Errorf("remote masking guard response read failed: %w", err)
++	}
++	if len(rb) > guardMaxResponseBytes {
++		return nil, errors.New("remote masking guard response too large")
++	}
++	return decodeGuardDetect(texts, rb)
++}
++
++// decodeGuardDetect reads and validates the service's response against
++// the texts it was asked about: one result per text, exact raw label set,
++// UTF-8 byte spans inside their text, finite scores in [guard.Floor, 1],
++// sorted and non-overlapping. Anything else is an error, with nothing
++// applied.
++func decodeGuardDetect(texts []string, body []byte) ([][]redact.Found, error) {
++	dec := json.NewDecoder(bytes.NewReader(body))
++	dec.DisallowUnknownFields()
++	var resp guardDetectResponse
++	if err := dec.Decode(&resp); err != nil {
++		return nil, fmt.Errorf("remote masking guard response is not valid JSON: %w", err)
++	}
++	// Decoder.More() returns false at a closing ] or }, so it would take
++	// a second ] or } after the response for nothing. The only valid end
++	// is io.EOF from a second Decode.
++	var extra struct{}
++	if err := dec.Decode(&extra); err != io.EOF {
++		return nil, errors.New("remote masking guard response has trailing data")
++	}
++	if len(resp.Results) != len(texts) {
++		return nil, fmt.Errorf("remote masking guard returned %d results for %d texts", len(resp.Results), len(texts))
++	}
++	out := make([][]redact.Found, len(texts))
++	for i, r := range resp.Results {
++		if r.Findings == nil {
++			return nil, fmt.Errorf("remote masking guard response for text %d has no findings array", i)
++		}
++		text := texts[i]
++		prevEnd := 0
++		for j, f := range *r.Findings {
++			if !guardRawLabels[f.Label] {
++				return nil, fmt.Errorf("remote masking guard returned unknown label %q for text %d", f.Label, i)
++			}
++			if f.Start < 0 || f.End > len(text) || f.Start >= f.End {
++				return nil, fmt.Errorf("remote masking guard returned invalid span [%d,%d) for text %d of %d bytes", f.Start, f.End, i, len(text))
++			}
++			if j > 0 && f.Start < prevEnd {
++				return nil, fmt.Errorf("remote masking guard returned overlapping or unsorted spans for text %d", i)
++			}
++			if math.IsNaN(f.Score) || math.IsInf(f.Score, 0) || f.Score < 0 || f.Score > 1 {
++				return nil, fmt.Errorf("remote masking guard returned score %v for text %d", f.Score, i)
++			}
++			prevEnd = f.End
++			if f.Score < guard.Floor {
++				continue // below guard.Find's Floor: never a span
++			}
++			out[i] = append(out[i], redact.Found{Start: f.Start, End: f.End, Label: guardLabel(f.Label),
++				Score: float64(float32(f.Score))})
++		}
++	}
++	return out, nil
++}
+diff --git a/internal/pii/guardremote_test.go b/internal/pii/guardremote_test.go
+new file mode 100644
+index 0000000..245c502
+--- /dev/null
++++ b/internal/pii/guardremote_test.go
+@@ -0,0 +1,319 @@
++package pii
++
++import (
++	"context"
++	"encoding/json"
++	"errors"
++	"io"
++	"net/http"
++	"net/http/httptest"
++	"strings"
++	"sync/atomic"
++	"testing"
++	"time"
++
++	"github.com/yetone/magpie/internal/redact"
++)
++
++func setRemote(t *testing.T, url, token, failClosed string) {
++	t.Helper()
++	t.Setenv(guardURLEnv, url)
++	t.Setenv(guardTokenEnv, token)
++	t.Setenv(guardFailClosedEnv, failClosed)
++}
++
++func TestGuardRemoteRequestShapeAndMapping(t *testing.T) {
++	const text = "hello alice@example.com"
++	var got struct {
++		method, path, auth, ctype string
++		texts                     []string
++	}
++	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		got.method, got.path, got.ctype = r.Method, r.URL.Path, r.Header.Get("Content-Type")
++		got.auth = r.Header.Get("Authorization")
++		var req struct {
++			Texts []string `json:"texts"`
++		}
++		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
++			t.Errorf("request body: %v", err)
++		}
++		got.texts = req.Texts
++		w.Header().Set("Content-Type", "application/json")
++		_, _ = io.WriteString(w, `{"results":[{"findings":[
++			{"start":0,"end":5,"label":"private_person","score":0.875},
++			{"start":6,"end":23,"label":"email","score":0.95}
++		]}]}`)
++	}))
++	defer srv.Close()
++	// trailing slash in the URL is ignored
++	setRemote(t, srv.URL+"/", "fake-token-123", "")
++	out, err := guardRemoteClassify(context.Background(), []string{text})
++	if err != nil {
++		t.Fatal(err)
++	}
++	if got.method != http.MethodPost || got.path != "/v1/detect" {
++		t.Fatalf("request %s %s", got.method, got.path)
++	}
++	if got.auth != "Bearer fake-token-123" {
++		t.Fatalf("Authorization %q", got.auth)
++	}
++	if !strings.HasPrefix(got.ctype, "application/json") {
++		t.Fatalf("Content-Type %q", got.ctype)
++	}
++	if len(got.texts) != 1 || got.texts[0] != text {
++		t.Fatalf("texts %#v", got.texts)
++	}
++	if len(out) != 1 || len(out[0]) != 2 {
++		t.Fatalf("findings %#v", out)
++	}
++	if out[0][0].Label != "private_person" || out[0][0].Start != 0 || out[0][0].End != 5 || out[0][0].Score != float64(float32(0.875)) {
++		t.Fatalf("person finding %#v", out[0][0])
++	}
++	if out[0][1].Label != "private_email" || out[0][1].Start != 6 || out[0][1].End != 23 || out[0][1].Score != float64(float32(0.95)) {
++		t.Fatalf("email finding %#v", out[0][1])
++	}
++}
++
++func TestGuardRemoteBatchOrder(t *testing.T) {
++	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		var req struct {
++			Texts []string `json:"texts"`
++		}
++		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
++			t.Errorf("request: %v", err)
++		}
++		if len(req.Texts) != 2 || req.Texts[0] != "aaaa" || req.Texts[1] != "bbbbbb" {
++			t.Errorf("texts %#v", req.Texts)
++		}
++		_, _ = io.WriteString(w, `{"results":[
++			{"findings":[{"start":1,"end":3,"label":"private_person","score":0.9}]},
++			{"findings":[{"start":0,"end":4,"label":"common_secret","score":0.85}]}
++		]}`)
++	}))
++	defer srv.Close()
++	setRemote(t, srv.URL, "", "")
++	out, err := guardRemoteClassify(context.Background(), []string{"aaaa", "bbbbbb"})
++	if err != nil {
++		t.Fatal(err)
++	}
++	if len(out) != 2 || len(out[0]) != 1 || len(out[1]) != 1 {
++		t.Fatalf("results %#v", out)
++	}
++	if out[0][0].Label != "private_person" || out[0][0].Start != 1 || out[0][0].End != 3 {
++		t.Fatalf("first result %#v", out[0][0])
++	}
++	if out[1][0].Label != "secret" || out[1][0].Start != 0 || out[1][0].End != 4 {
++		t.Fatalf("second result %#v", out[1][0])
++	}
++}
++
++func TestGuardRemoteNoTokenNoAuthorizationHeader(t *testing.T) {
++	var auth string
++	var called atomic.Int32
++	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		called.Add(1)
++		auth = r.Header.Get("Authorization")
++		if r.URL.Path != "/prefix/v1/detect" {
++			t.Errorf("path %q", r.URL.Path)
++		}
++		io.WriteString(w, `{"results":[{"findings":[]}]}`)
++	}))
++	defer srv.Close()
++	setRemote(t, srv.URL+"/prefix", "", "")
++	if _, err := guardRemoteClassify(context.Background(), []string{"abc"}); err != nil {
++		t.Fatal(err)
++	}
++	if called.Load() != 1 || auth != "" {
++		t.Fatalf("called %d, Authorization %q", called.Load(), auth)
++	}
++}
++
++func TestGuardRemoteLabelsMappedLikeLocal(t *testing.T) {
++	// every raw label of guard.Find maps exactly as guardLabel does, and
++	// the score is the float32 the cache keeps
++	labels := []string{"email", "phone", "account", "payment_card", "ip_address", "url", "common_secret", "private_address", "private_date", "private_person"}
++	for _, l := range labels {
++		if !guardRawLabels[l] || guardLabel(l) == "" {
++			t.Errorf("label %q missing", l)
++		}
++	}
++	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		var req struct{ Texts []string }
++		json.NewDecoder(r.Body).Decode(&req)
++		_ = req.Texts[0]
++		type f struct {
++			Start int     `json:"start"`
++			End   int     `json:"end"`
++			Label string  `json:"label"`
++			Score float64 `json:"score"`
++		}
++		var fs []f
++		at := 0
++		for _, l := range labels {
++			fs = append(fs, f{at, at + 1, l, 0.9})
++			at++
++		}
++		// below Floor is dropped, not applied
++		fs = append(fs, f{at, at + 1, "email", 0.49})
++		json.NewEncoder(w).Encode(map[string]any{"results": []any{map[string]any{"findings": fs}}})
++	}))
++	defer srv.Close()
++	setRemote(t, srv.URL, "", "")
++	out, err := guardRemoteClassify(context.Background(), []string{strings.Repeat("x", len(labels)+1)})
++	if err != nil {
++		t.Fatal(err)
++	}
++	if len(out[0]) != len(labels) {
++		t.Fatalf("got %d findings, want %d: %#v", len(out[0]), len(labels), out[0])
++	}
++	for i, l := range labels {
++		if out[0][i].Label != guardLabel(l) {
++			t.Errorf("%s mapped to %s, want %s", l, out[0][i].Label, guardLabel(l))
++		}
++	}
++}
++
++func TestGuardRemoteInvalidResponses(t *testing.T) {
++	// Each body is invalid: the call must return an error and no spans.
++	cases := map[string]string{
++		"bad json":            `{"results":`,
++		"trailing data":       `{"results":[{"findings":[]}]} {}`,
++		"trailing bracket":    `{"results":[{"findings":[]}]}]`,
++		"trailing brace":      `{"results":[{"findings":[]}]}}`,
++		"unknown field":       `{"results":[{"findings":[],"extra":1}]}`,
++		"wrong count":         `{"results":[]}`,
++		"missing findings":    `{"results":[{}]}`,
++		"null findings":       `{"results":[{"findings":null}]}`,
++		"unknown label":       `{"results":[{"findings":[{"start":0,"end":1,"label":"bogus","score":0.9}]}]}`,
++		"negative start":      `{"results":[{"findings":[{"start":-1,"end":1,"label":"email","score":0.9}]}]}`,
++		"past end":            `{"results":[{"findings":[{"start":0,"end":99,"label":"email","score":0.9}]}]}`,
++		"empty span":          `{"results":[{"findings":[{"start":1,"end":1,"label":"email","score":0.9}]}]}`,
++		"score over one":      `{"results":[{"findings":[{"start":0,"end":1,"label":"email","score":1.1}]}]}`,
++		"score negative":      `{"results":[{"findings":[{"start":0,"end":1,"label":"email","score":-0.1}]}]}`,
++		"overlapping spans":   `{"results":[{"findings":[{"start":0,"end":3,"label":"email","score":0.9},{"start":2,"end":4,"label":"phone","score":0.9}]}]}`,
++		"unsorted spans":      `{"results":[{"findings":[{"start":2,"end":4,"label":"email","score":0.9},{"start":0,"end":1,"label":"phone","score":0.9}]}]}`,
++		"wrong type for text": `{"results":[{"findings":[{"start":"0","end":1,"label":"email","score":0.9}]}]}`,
++	}
++	for name, body := range cases {
++		t.Run(name, func(t *testing.T) {
++			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++				io.WriteString(w, body)
++			}))
++			defer srv.Close()
++			setRemote(t, srv.URL, "", "")
++			out, err := guardRemoteClassify(context.Background(), []string{"abc"})
++			if err == nil {
++				t.Fatalf("no error for %s: %#v", name, out)
++			}
++			if out != nil {
++				t.Fatalf("returned findings on invalid response: %#v", out)
++			}
++		})
++	}
++}
++
++func TestGuardRemoteHTTPFailureLeaksNothing(t *testing.T) {
++	const text = "secret text marker-9f3k2"
++	const token = "fake-secret-token-7x2"
++	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		w.WriteHeader(http.StatusInternalServerError)
++		// a broken service echoing everything it saw must not end up in
++		// the client's error or log
++		io.WriteString(w, `{"error":"boom","token":"`+token+`","text":"`+text+`"}`)
++	}))
++	defer srv.Close()
++	setRemote(t, srv.URL, token, "")
++	_, err := guardRemoteClassify(context.Background(), []string{text})
++	if err == nil {
++		t.Fatal("no error for HTTP 500")
++	}
++	if !strings.Contains(err.Error(), "500") {
++		t.Fatalf("error does not name the status: %v", err)
++	}
++	for _, s := range []string{text, token, "marker-9f3k2", "fake-secret-token"} {
++		if strings.Contains(err.Error(), s) {
++			t.Fatalf("error leaked %q: %v", s, err)
++		}
++	}
++}
++
++func TestGuardRemoteContextDeadline(t *testing.T) {
++	release := make(chan struct{})
++	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		select {
++		case <-r.Context().Done():
++		case <-release:
++		}
++	}))
++	defer srv.Close()
++	defer close(release)
++	setRemote(t, srv.URL, "", "")
++	ctx, cancel := context.WithTimeout(context.Background(), 80*time.Millisecond)
++	defer cancel()
++	start := time.Now()
++	_, err := guardRemoteClassify(ctx, []string{"abc"})
++	if err == nil {
++		t.Fatal("no error when the request's deadline ends")
++	}
++	if !errors.Is(err, context.DeadlineExceeded) && !strings.Contains(err.Error(), "deadline") {
++		t.Fatalf("error is not the deadline: %v", err)
++	}
++	if took := time.Since(start); took > 2*time.Second {
++		t.Fatalf("the HTTP call outlived the request's deadline: %v", took)
++	}
++}
++
++func TestGuardRemoteLimits(t *testing.T) {
++	var called atomic.Int32
++	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		called.Add(1)
++		io.WriteString(w, `{"results":[]}`)
++	}))
++	defer srv.Close()
++	setRemote(t, srv.URL, "", "")
++	if out, err := guardRemoteClassify(context.Background(), nil); err != nil || len(out) != 0 {
++		t.Fatalf("empty batch: %#v, %v", out, err)
++	}
++	if _, err := guardRemoteClassify(context.Background(), make([]string, guardMaxTexts+1)); err == nil {
++		t.Fatal("too many texts accepted")
++	}
++	if _, err := guardRemoteClassify(context.Background(), []string{strings.Repeat("a", guardMaxTextBytes+1)}); err == nil {
++		t.Fatal("oversize text accepted")
++	}
++	if called.Load() != 0 {
++		t.Fatalf("an invalid local batch reached the server %d times", called.Load())
++	}
++}
++
++func TestGuardRemoteConfigAndFailClosed(t *testing.T) {
++	t.Setenv(guardURLEnv, "")
++	t.Setenv(guardFailClosedEnv, "1")
++	if GuardRemoteConfigured() || GuardFailClosed() {
++		t.Fatal("fail-closed without a remote URL")
++	}
++	t.Setenv(guardURLEnv, "  http://127.0.0.1:1/  ")
++	if !GuardRemoteConfigured() {
++		t.Fatal("URL with spaces/slash not configured")
++	}
++	for _, c := range []struct {
++		v  string
++		on bool
++	}{{"1", true}, {"true", true}, {"TRUE", true}, {"yes", false}, {"0", false}, {"", false}} {
++		t.Setenv(guardFailClosedEnv, c.v)
++		if got := GuardFailClosed(); got != c.on {
++			t.Errorf("MAGPIE_GUARD_FAIL_CLOSED=%q: %v, want %v", c.v, got, c.on)
++		}
++	}
++}
++
++// The local path is untouched: without MAGPIE_GUARD_URL, guardClassify
++// doesn't call the remote (GuardRemoteConfigured false) and the local
++// path's labels/scores/cache are covered by the package's other tests.
++func TestGuardRemoteOffKeepsLocalPath(t *testing.T) {
++	t.Setenv(guardURLEnv, "")
++	t.Setenv(guardTokenEnv, "should-not-matter")
++	if GuardRemoteConfigured() {
++		t.Fatal("remote configured with no URL")
++	}
++	var _ = []redact.Found{}
++}
+diff --git a/internal/pii/pii.go b/internal/pii/pii.go
+index d7716fb..8e5e748 100644
+--- a/internal/pii/pii.go
++++ b/internal/pii/pii.go
+@@ -328,7 +328,7 @@ func Choose(name string, on bool) string {
+ 	case PrivacyFilter, AstrLinkGuard:
+ 		return name
+ 	}
+-	if on && !guardInstalled() && Installed() {
++	if on && !guardInstalled() && !GuardRemoteConfigured() && Installed() {
+ 		return PrivacyFilter
+ 	}
+ 	return AstrLinkGuard
