@@ -58,9 +58,11 @@ jobs:
 
       - name: Run patched package tests
         working-directory: upstream
+        env:
+          CGO_ENABLED: '0'
         run: |
-          go vet ./internal/masking ./internal/pii ./internal/pii/guard
-          go test -count=1 ./internal/masking/... ./internal/pii
+          go vet -tags nogui,grpcnotrace ./internal/masking ./internal/pii ./internal/pii/guard
+          go test -tags nogui,grpcnotrace -count=1 ./internal/masking/... ./internal/pii
 
       - name: Build static Linux amd64 binary
         working-directory: upstream
